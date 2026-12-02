@@ -40,18 +40,33 @@ async function getAllOrganizationPublicRepos(org, accessToken) {
 
   const octokit = getOctokit(accessToken);
 
-  // eslint-disable-next-line camelcase
-  const parameters = { org, page: 1, per_page: 100, type: 'public' };
+  // The GitHub handle of a collective can be a user rather than an organization: GitHub answers 404 on
+  // /orgs/:org/repos, then list the user's own public repositories.
+  // https://docs.github.com/rest/repos/repos#list-organization-repositories
+  // https://docs.github.com/rest/repos/repos#list-repositories-for-a-user
+  /* eslint-disable camelcase */
+  const listOrgRepos = (page) => octokit.repos.listForOrg({ org, page, per_page: 100, type: 'public' });
+  const listUserRepos = (page) => octokit.repos.listForUser({ username: org, page, per_page: 100, type: 'owner' });
+  /* eslint-enable camelcase */
 
+  let listRepos = listOrgRepos;
   let repos = [];
   let fetchRepos;
+  let page = 1;
   do {
-    // https://octokit.github.io/rest.js/v18#repos-list-for-org
-    // https://developer.github.com/v3/repos/#list-organization-repositories
-    fetchRepos = await octokit.repos.listForOrg(parameters).then(getData);
+    try {
+      fetchRepos = await listRepos(page).then(getData);
+    } catch (error) {
+      if (error.status !== 404 || listRepos !== listOrgRepos) {
+        throw error;
+      }
+      logger.verbose(`${org} is not a GitHub organization, listing its repositories as a user`);
+      listRepos = listUserRepos;
+      fetchRepos = await listRepos(page).then(getData);
+    }
     repos = [...repos, ...fetchRepos];
-    parameters.page++;
-  } while (fetchRepos.length === parameters.per_page);
+    page++;
+  } while (fetchRepos.length === 100);
 
   repos = repos.map(compactRepo);
 

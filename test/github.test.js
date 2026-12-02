@@ -29,12 +29,17 @@ const orgs = {
   secondaryratelimited: [{ name: 'limited', owner: { login: 'secondaryratelimited' }, stargazers_count: 1 }],
   secondarynoretry: [{ name: 'limited', owner: { login: 'secondarynoretry' }, stargazers_count: 1 }],
 };
+// GitHub users: /orgs/:user/repos is a 404 for them
+const users = {
+  medz: [{ name: 'app', owner: { login: 'medz' }, stargazers_count: 7 }],
+};
 const contributors = {
   'babel/babel': range(150, (i) => ({ login: `user-${i}`, contributions: i + 1, id: i })),
   'babel/repo-0': [{ login: 'user-0', contributions: 10 }],
   'babel/empty': null, // 204 No Content
   'firoorg/firo': [{ login: 'reuben', contributions: 5 }],
   'firoorg/bitcoin': [{ login: 'satoshi', contributions: 100 }],
+  'medz/app': [{ login: 'medz', contributions: 42 }],
 };
 
 // Repositories answering with an error status, and its headers
@@ -70,8 +75,11 @@ before(() => {
     const page = Number(url.searchParams.get('page') || 1);
     const perPage = Number(url.searchParams.get('per_page') || 30);
     let match;
-    if ((match = url.pathname.match(/^\/orgs\/([^/]+)\/repos$/))) {
-      return json(orgs[match[1]] || [], page, perPage);
+    if ((match = url.pathname.match(/^\/orgs\/([^/]+)\/repos$/)) && orgs[match[1]]) {
+      return json(orgs[match[1]], page, perPage);
+    }
+    if ((match = url.pathname.match(/^\/users\/([^/]+)\/repos$/)) && users[match[1]]) {
+      return json(users[match[1]], page, perPage);
     }
     if ((match = url.pathname.match(/^\/repos\/([^/]+\/[^/]+)\/contributors$/))) {
       const error = errors[match[1]];
@@ -148,4 +156,18 @@ test('organization: rate limits still fail it, not to cache partial contributors
   await assert.rejects(getOrgData('ratelimited'), { status: 403 });
   await assert.rejects(getOrgData('secondaryratelimited'), { status: 403 });
   await assert.rejects(getOrgData('secondarynoretry'), { status: 403 });
+});
+
+test('organization: a GitHub user instead, their own public repositories', async () => {
+  const { contributorData, repoData } = await getOrgData('medz');
+  assert.deepEqual(contributorData, { medz: 42 });
+  assert.deepEqual(repoData, { app: { stars: 7 } });
+  assert.deepEqual(
+    requests.filter((r) => !r.path.startsWith('/repos/')).map((r) => r.path),
+    ['/orgs/medz/repos?page=1&per_page=100&type=public', '/users/medz/repos?page=1&per_page=100&type=owner'],
+  );
+});
+
+test('organization: neither an organization nor a user still fails', async () => {
+  await assert.rejects(getOrgData('nobody'), { status: 404 });
 });
