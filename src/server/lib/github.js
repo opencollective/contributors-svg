@@ -66,6 +66,17 @@ const noContentToArray = (value) => (isArray(value) ? value : []);
 // organization instead of failing its whole banner. Others (rate limit, server errors) still fail it.
 const UNAVAILABLE_REPOSITORY_STATUSES = [404, 409, 451];
 
+const isRateLimit = (error) => {
+  const headers = get(error, ['response', 'headers'], {});
+  return headers['x-ratelimit-remaining'] === '0' || has(headers, 'retry-after');
+};
+
+// A 403 that is not a rate limit is GitHub refusing this repository only: "The history or contributor
+// list is too large to list contributors for this repository via the API" (torvalds/linux), or
+// "Repository access blocked".
+const isUnavailableRepository = (error) =>
+  UNAVAILABLE_REPOSITORY_STATUSES.includes(error.status) || (error.status === 403 && !isRateLimit(error));
+
 const getAllContributors = async (repo) => {
   const cacheKey = `repos_contributors_${repo.owner}_${repo.repo}`;
   const fromCache = await cache.get(cacheKey);
@@ -121,7 +132,7 @@ export const getOrgData = (org) => {
       try {
         contributors = await getAllContributors({ owner: repo.owner.login, repo: repo.name });
       } catch (error) {
-        if (!UNAVAILABLE_REPOSITORY_STATUSES.includes(error.status)) {
+        if (!isUnavailableRepository(error)) {
           throw error;
         }
         logger.warn(`Skipping repository ${repo.owner.login}/${repo.name} of ${org}: HTTP ${error.status}`);

@@ -23,8 +23,10 @@ const orgs = {
     { name: 'firo', owner: { login: 'firoorg' }, stargazers_count: 800 },
     { name: 'bitcoin', owner: { login: 'firoorg' }, stargazers_count: 5, fork: true },
     { name: 'zedwallet-ios', owner: { login: 'firoorg' }, stargazers_count: 3 },
+    { name: 'huge', owner: { login: 'firoorg' }, stargazers_count: 2 },
   ],
   ratelimited: [{ name: 'limited', owner: { login: 'ratelimited' }, stargazers_count: 1 }],
+  secondaryratelimited: [{ name: 'limited', owner: { login: 'secondaryratelimited' }, stargazers_count: 1 }],
 };
 const contributors = {
   'babel/babel': range(150, (i) => ({ login: `user-${i}`, contributions: i + 1, id: i })),
@@ -34,10 +36,12 @@ const contributors = {
   'firoorg/bitcoin': [{ login: 'satoshi', contributions: 100 }],
 };
 
-// Repositories answering with an error status
+// Repositories answering with an error status, and its headers
 const errors = {
-  'firoorg/zedwallet-ios': 451, // Unavailable For Legal Reasons
-  'ratelimited/limited': 403,
+  'firoorg/zedwallet-ios': { status: 451 }, // Unavailable For Legal Reasons
+  'firoorg/huge': { status: 403 }, // The history or contributor list is too large (torvalds/linux)
+  'ratelimited/limited': { status: 403, headers: { 'x-ratelimit-remaining': '0' } },
+  'secondaryratelimited/limited': { status: 403, headers: { 'retry-after': '60' } },
 };
 
 const requests = [];
@@ -63,10 +67,11 @@ before(() => {
       return json(orgs[match[1]] || [], page, perPage);
     }
     if ((match = url.pathname.match(/^\/repos\/([^/]+\/[^/]+)\/contributors$/))) {
-      if (errors[match[1]]) {
+      const error = errors[match[1]];
+      if (error) {
         return new Response(JSON.stringify({ message: 'Error' }), {
-          status: errors[match[1]],
-          headers: { 'content-type': 'application/json' },
+          status: error.status,
+          headers: { 'content-type': 'application/json', ...error.headers },
         });
       }
       const list = contributors[match[1]];
@@ -132,6 +137,7 @@ test('organization: forks are skipped, and so are repositories that cannot be re
   assert.ok(!requests.some((r) => r.path.startsWith('/repos/firoorg/bitcoin/')));
 });
 
-test('organization: other errors still fail it, not to cache partial contributors', async () => {
+test('organization: rate limits still fail it, not to cache partial contributors', async () => {
   await assert.rejects(getOrgData('ratelimited'), { status: 403 });
+  await assert.rejects(getOrgData('secondaryratelimited'), { status: 403 });
 });
