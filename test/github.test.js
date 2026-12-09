@@ -27,6 +27,7 @@ const orgs = {
   ],
   ratelimited: [{ name: 'limited', owner: { login: 'ratelimited' }, stargazers_count: 1 }],
   secondaryratelimited: [{ name: 'limited', owner: { login: 'secondaryratelimited' }, stargazers_count: 1 }],
+  secondarynoretry: [{ name: 'limited', owner: { login: 'secondarynoretry' }, stargazers_count: 1 }],
 };
 const contributors = {
   'babel/babel': range(150, (i) => ({ login: `user-${i}`, contributions: i + 1, id: i })),
@@ -42,6 +43,12 @@ const errors = {
   'firoorg/huge': { status: 403 }, // The history or contributor list is too large (torvalds/linux)
   'ratelimited/limited': { status: 403, headers: { 'x-ratelimit-remaining': '0' } },
   'secondaryratelimited/limited': { status: 403, headers: { 'retry-after': '60' } },
+  // Secondary rate limit with requests left and no retry-after: only the message says it
+  'secondarynoretry/limited': {
+    status: 403,
+    headers: { 'x-ratelimit-remaining': '4000' },
+    message: 'You have exceeded a secondary rate limit. Please wait a few minutes before you try again.',
+  },
 };
 
 const requests = [];
@@ -69,7 +76,7 @@ before(() => {
     if ((match = url.pathname.match(/^\/repos\/([^/]+\/[^/]+)\/contributors$/))) {
       const error = errors[match[1]];
       if (error) {
-        return new Response(JSON.stringify({ message: 'Error' }), {
+        return new Response(JSON.stringify({ message: error.message || 'Error' }), {
           status: error.status,
           headers: { 'content-type': 'application/json', ...error.headers },
         });
@@ -140,4 +147,5 @@ test('organization: forks are skipped, and so are repositories that cannot be re
 test('organization: rate limits still fail it, not to cache partial contributors', async () => {
   await assert.rejects(getOrgData('ratelimited'), { status: 403 });
   await assert.rejects(getOrgData('secondaryratelimited'), { status: 403 });
+  await assert.rejects(getOrgData('secondarynoretry'), { status: 403 });
 });

@@ -66,9 +66,13 @@ const noContentToArray = (value) => (isArray(value) ? value : []);
 // organization instead of failing its whole banner. Others (rate limit, server errors) still fail it.
 const UNAVAILABLE_REPOSITORY_STATUSES = [404, 409, 451];
 
+// A secondary rate limit can come without `retry-after` and with requests left in the primary limit: GitHub
+// then only says so in the message ("You have exceeded a secondary rate limit").
+// https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#exceeding-the-rate-limit
 const isRateLimit = (error) => {
   const headers = get(error, ['response', 'headers'], {});
-  return headers['x-ratelimit-remaining'] === '0' || has(headers, 'retry-after');
+  const message = get(error, ['response', 'data', 'message']) || error.message || '';
+  return headers['x-ratelimit-remaining'] === '0' || has(headers, 'retry-after') || /rate limit/i.test(message);
 };
 
 // A 403 that is not a rate limit is GitHub refusing this repository only: "The history or contributor
