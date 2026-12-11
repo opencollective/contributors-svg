@@ -20,10 +20,15 @@ const orgs = {
     { name: 'babel', owner: { login: 'babel' }, stargazers_count: 1000 },
   ],
 };
+// GitHub users: /orgs/:user/repos is a 404 for them
+const users = {
+  medz: [{ name: 'app', owner: { login: 'medz' }, stargazers_count: 7 }],
+};
 const contributors = {
   'babel/babel': range(150, (i) => ({ login: `user-${i}`, contributions: i + 1, id: i })),
   'babel/repo-0': [{ login: 'user-0', contributions: 10 }],
   'babel/empty': null, // 204 No Content
+  'medz/app': [{ login: 'medz', contributions: 42 }],
 };
 
 const requests = [];
@@ -45,8 +50,11 @@ before(() => {
     const page = Number(url.searchParams.get('page') || 1);
     const perPage = Number(url.searchParams.get('per_page') || 30);
     let match;
-    if ((match = url.pathname.match(/^\/orgs\/([^/]+)\/repos$/))) {
-      return json(orgs[match[1]] || [], page, perPage);
+    if ((match = url.pathname.match(/^\/orgs\/([^/]+)\/repos$/)) && orgs[match[1]]) {
+      return json(orgs[match[1]], page, perPage);
+    }
+    if ((match = url.pathname.match(/^\/users\/([^/]+)\/repos$/)) && users[match[1]]) {
+      return json(users[match[1]], page, perPage);
     }
     if ((match = url.pathname.match(/^\/repos\/([^/]+\/[^/]+)\/contributors$/))) {
       const list = contributors[match[1]];
@@ -103,4 +111,18 @@ test('organization: all pages of public repositories, contributions summed acros
   // user-0: 1 in babel/babel, 10 in babel/repo-0
   assert.equal(contributorData['user-0'], 11);
   assert.equal(contributorData['user-149'], 150);
+});
+
+test('organization: a GitHub user instead, their own public repositories', async () => {
+  const { contributorData, repoData } = await getOrgData('medz');
+  assert.deepEqual(contributorData, { medz: 42 });
+  assert.deepEqual(repoData, { app: { stars: 7 } });
+  assert.deepEqual(
+    requests.filter((r) => !r.path.startsWith('/repos/')).map((r) => r.path),
+    ['/orgs/medz/repos?page=1&per_page=100&type=public', '/users/medz/repos?page=1&per_page=100&type=owner'],
+  );
+});
+
+test('organization: neither an organization nor a user still fails', async () => {
+  await assert.rejects(getOrgData('nobody'), { status: 404 });
 });
