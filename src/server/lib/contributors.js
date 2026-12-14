@@ -143,7 +143,10 @@ const updateContributors = async (collective) => {
     if (e.status === 404) {
       return rememberNotFound(collective);
     }
-    throw e;
+    // Transient (GitHub 5xx, rate limit, network): answered 503 by the banner, and not remembered
+    throw new Error(`Not available. Fetching ${what} for collective '${collective.slug}': ${e.message}`, {
+      cause: e,
+    });
   }
 };
 

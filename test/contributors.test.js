@@ -186,7 +186,7 @@ test('transient GitHub error: fails as not remembered, retried on the next reque
   collectives.flaky = { id: 10, slug: 'flaky', githubHandle: 'owner/flaky', settings: {} };
   for (const status of [500, 403]) {
     failures.flaky = httpError(status);
-    await assert.rejects(fetchContributors({ collectiveSlug: 'flaky' }), { status });
+    await assert.rejects(fetchContributors({ collectiveSlug: 'flaky' }), /^Error: Not available/);
   }
   assert.equal(await cache.get('contributors_flaky'), undefined);
   delete failures.flaky;
