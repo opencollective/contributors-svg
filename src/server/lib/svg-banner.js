@@ -54,7 +54,7 @@ export function generateSvgBanner(usersList, options) {
   if (options.buttonImage) {
     users.push({
       slug: collectiveSlug,
-      website: `${WEBSITE_URL}/${collectiveSlug}#support`,
+      website: `${WEBSITE_URL}/${collectiveSlug}#category-CONTRIBUTE`,
     });
 
     promises.push(imageRequest(options.buttonImage));
