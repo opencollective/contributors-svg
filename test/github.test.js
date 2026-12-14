@@ -19,11 +19,36 @@ const orgs = {
     ...range(100, (i) => ({ name: `repo-${i}`, owner: { login: 'babel' }, stargazers_count: i })),
     { name: 'babel', owner: { login: 'babel' }, stargazers_count: 1000 },
   ],
+  firoorg: [
+    { name: 'firo', owner: { login: 'firoorg' }, stargazers_count: 800 },
+    { name: 'bitcoin', owner: { login: 'firoorg' }, stargazers_count: 5, fork: true },
+    { name: 'zedwallet-ios', owner: { login: 'firoorg' }, stargazers_count: 3 },
+    { name: 'huge', owner: { login: 'firoorg' }, stargazers_count: 2 },
+  ],
+  ratelimited: [{ name: 'limited', owner: { login: 'ratelimited' }, stargazers_count: 1 }],
+  secondaryratelimited: [{ name: 'limited', owner: { login: 'secondaryratelimited' }, stargazers_count: 1 }],
+  secondarynoretry: [{ name: 'limited', owner: { login: 'secondarynoretry' }, stargazers_count: 1 }],
 };
 const contributors = {
   'babel/babel': range(150, (i) => ({ login: `user-${i}`, contributions: i + 1, id: i })),
   'babel/repo-0': [{ login: 'user-0', contributions: 10 }],
   'babel/empty': null, // 204 No Content
+  'firoorg/firo': [{ login: 'reuben', contributions: 5 }],
+  'firoorg/bitcoin': [{ login: 'satoshi', contributions: 100 }],
+};
+
+// Repositories answering with an error status, and its headers
+const errors = {
+  'firoorg/zedwallet-ios': { status: 451 }, // Unavailable For Legal Reasons
+  'firoorg/huge': { status: 403 }, // The history or contributor list is too large (torvalds/linux)
+  'ratelimited/limited': { status: 403, headers: { 'x-ratelimit-remaining': '0' } },
+  'secondaryratelimited/limited': { status: 403, headers: { 'retry-after': '60' } },
+  // Secondary rate limit with requests left and no retry-after: only the message says it
+  'secondarynoretry/limited': {
+    status: 403,
+    headers: { 'x-ratelimit-remaining': '4000' },
+    message: 'You have exceeded a secondary rate limit. Please wait a few minutes before you try again.',
+  },
 };
 
 const requests = [];
@@ -49,6 +74,13 @@ before(() => {
       return json(orgs[match[1]] || [], page, perPage);
     }
     if ((match = url.pathname.match(/^\/repos\/([^/]+\/[^/]+)\/contributors$/))) {
+      const error = errors[match[1]];
+      if (error) {
+        return new Response(JSON.stringify({ message: error.message || 'Error' }), {
+          status: error.status,
+          headers: { 'content-type': 'application/json', ...error.headers },
+        });
+      }
       const list = contributors[match[1]];
       if (list === null) {
         return new Response(null, { status: 204 });
@@ -103,4 +135,17 @@ test('organization: all pages of public repositories, contributions summed acros
   // user-0: 1 in babel/babel, 10 in babel/repo-0
   assert.equal(contributorData['user-0'], 11);
   assert.equal(contributorData['user-149'], 150);
+});
+
+test('organization: forks are skipped, and so are repositories that cannot be read', async () => {
+  const { contributorData, repoData } = await getOrgData('firoorg');
+  assert.deepEqual(contributorData, { reuben: 5 });
+  assert.deepEqual(Object.keys(repoData), ['firo']);
+  assert.ok(!requests.some((r) => r.path.startsWith('/repos/firoorg/bitcoin/')));
+});
+
+test('organization: rate limits still fail it, not to cache partial contributors', async () => {
+  await assert.rejects(getOrgData('ratelimited'), { status: 403 });
+  await assert.rejects(getOrgData('secondaryratelimited'), { status: 403 });
+  await assert.rejects(getOrgData('secondarynoretry'), { status: 403 });
 });
