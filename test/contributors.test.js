@@ -15,6 +15,7 @@ const stub = (file, exports) => {
 };
 
 const collectives = {};
+const failures = {};
 const calls = { graphql: 0, org: [], repo: [] };
 let running = 0;
 let maxRunning = 0;
@@ -44,6 +45,9 @@ stub('github.js', {
   },
   getRepoData: async (options) => {
     calls.repo.push(options);
+    if (failures[options.repo]) {
+      throw failures[options.repo];
+    }
     return githubData({ dave: 2 });
   },
 });
@@ -144,4 +148,68 @@ test('stale entry of an account gone from the API: still served, the refresh err
   assert.deepEqual(await fetchContributors({ collectiveSlug: 'gone' }), { erin: 4 });
   await waitFor(() => calls.graphql === 1);
   assert.deepEqual(await fetchContributors({ collectiveSlug: 'gone' }), { erin: 4 });
+});
+
+const httpError = (status) => Object.assign(new Error(`HTTP ${status}`), { status });
+
+test('repository 404 on GitHub: fast 404, remembered without calling GitHub again', async () => {
+  collectives.missing = { id: 6, slug: 'missing', githubHandle: 'owner/gone', settings: {} };
+  failures.gone = httpError(404);
+  const start = Date.now();
+  await assert.rejects(fetchContributors({ collectiveSlug: 'missing' }), /No collective found/);
+  assert.ok(Date.now() - start < 2000);
+  await assert.rejects(fetchContributors({ collectiveSlug: 'missing' }), /No collective found/);
+  assert.equal(calls.repo.length, 1);
+  assert.equal(calls.graphql, 1);
+});
+
+test('stale not found entry: still 404, refreshed in the background and recovers', async () => {
+  collectives.back = { id: 7, slug: 'back', githubHandle: 'owner/back', settings: {} };
+  await cache.set('contributors_back', { notFound: true, fetchedAt: Date.now() - 2 * DAY }, 60);
+  await assert.rejects(fetchContributors({ collectiveSlug: 'back' }), /No collective found/);
+  await waitFor(async () => (await cache.get('contributors_back')).contributors);
+  assert.deepEqual(await fetchContributors({ collectiveSlug: 'back' }), { dave: 2 });
+});
+
+test('no GitHub information or invalid githubRepo: fast 404, remembered', async () => {
+  collectives.nogithub = { id: 8, slug: 'nogithub', githubHandle: null, settings: {} };
+  collectives.badrepo = { id: 9, slug: 'badrepo', githubHandle: null, settings: { githubRepo: 'a/b/c' } };
+  for (const collectiveSlug of ['nogithub', 'badrepo']) {
+    await assert.rejects(fetchContributors({ collectiveSlug }), /No collective found/);
+    await assert.rejects(fetchContributors({ collectiveSlug }), /No collective found/);
+  }
+  assert.equal(calls.graphql, 2);
+  assert.deepEqual(calls.repo, []);
+});
+
+test('transient GitHub error: fails as not remembered, retried on the next request', async () => {
+  collectives.flaky = { id: 10, slug: 'flaky', githubHandle: 'owner/flaky', settings: {} };
+  for (const status of [500, 403]) {
+    failures.flaky = httpError(status);
+    await assert.rejects(fetchContributors({ collectiveSlug: 'flaky' }), { status });
+  }
+  assert.equal(await cache.get('contributors_flaky'), undefined);
+  delete failures.flaky;
+  assert.deepEqual(await fetchContributors({ collectiveSlug: 'flaky' }), { dave: 2 });
+  assert.equal(calls.repo.length, 3);
+});
+
+test('stale entry: a transient error on refresh keeps the good entry', async () => {
+  collectives.keep = { id: 11, slug: 'keep', githubHandle: 'owner/keep', settings: {} };
+  failures.keep = httpError(500);
+  await cache.set('contributors_keep', { contributors: { erin: 4 }, fetchedAt: Date.now() - 2 * DAY }, 60);
+  assert.deepEqual(await fetchContributors({ collectiveSlug: 'keep' }), { erin: 4 });
+  await waitFor(() => calls.repo.length === 1);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual((await cache.get('contributors_keep')).contributors, { erin: 4 });
+});
+
+test('concurrent requests for a cold slug: one GitHub fetch', async () => {
+  collectives.cold = { id: 12, slug: 'cold', githubHandle: 'cold', settings: {} };
+  const results = await Promise.all([1, 2, 3, 4].map(() => fetchContributors({ collectiveSlug: 'cold' })));
+  for (const contributors of results) {
+    assert.deepEqual(Object.keys(contributors), ['bob', 'alice', 'carol']);
+  }
+  assert.deepEqual(calls.org, ['cold']);
+  assert.equal(calls.graphql, 1);
 });
