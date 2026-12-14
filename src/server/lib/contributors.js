@@ -7,7 +7,7 @@ import { logger } from '../logger';
 import cache from './cache';
 import { getOrgData, getRepoData } from './github';
 import { graphqlRequest } from './graphql';
-import { sleep, sortObjectByValue } from './utils';
+import { sortObjectByValue } from './utils';
 
 const CONCURRENCY = 5;
 
@@ -20,8 +20,11 @@ const queue = new PQueue({ concurrency: CONCURRENCY });
 const STALE_AFTER = 24 * 60 * 60 * 1000; // 1 day
 const EXPIRES_IN = 7 * 24 * 60 * 60; // 7 days, in seconds
 
-// Slugs whose refresh is in progress, so concurrent requests don't start it again
-const refreshing = new Set();
+// Updates in progress by slug, so concurrent requests (cold or stale) share one GitHub fetch
+const updating = new Map();
+
+// How long a request waits for an update (slow organization scans keep running and fill the cache later)
+const WAIT_FOR_UPDATE = 10 * 1000;
 
 const accountQuery = gql /* GraphQL */ `
   query GithubContributors($collectiveSlug: String) {
@@ -40,19 +43,43 @@ const fetchAccount = async (collectiveSlug) => {
   return result.account;
 };
 
-// Entries written before `fetchedAt` was introduced are the contributors themselves: served, and stale
-const readEntry = (entry) => (entry.fetchedAt && entry.contributors ? entry : { contributors: entry, fetchedAt: 0 });
-
-const refreshInBackground = (collectiveSlug) => {
-  if (refreshing.has(collectiveSlug)) {
-    return;
+// Entries written before `fetchedAt` was introduced are the contributors themselves: served, and stale.
+// `notFound` entries remember a permanent failure (GitHub 404, no or invalid GitHub information).
+const readEntry = (entry) => {
+  if (entry.fetchedAt && (entry.contributors || entry.notFound)) {
+    return entry;
   }
-  refreshing.add(collectiveSlug);
-  logger.info(`Stale. Refreshing contributors for collective '${collectiveSlug}' in the background`);
-  fetchAccount(collectiveSlug)
-    .then(updateContributors)
-    .catch((e) => logger.warn(`Error while refreshing contributors for '${collectiveSlug}': ${e.message}`))
-    .finally(() => refreshing.delete(collectiveSlug));
+  return { contributors: entry, fetchedAt: 0 };
+};
+
+const notFoundError = (collectiveSlug) =>
+  new Error(`No collective found with GitHub contributors for slug ${collectiveSlug}`);
+
+const startUpdate = (collectiveSlug) => {
+  if (!updating.has(collectiveSlug)) {
+    logger.info(`Updating contributors for collective '${collectiveSlug}'`);
+    const promise = fetchAccount(collectiveSlug)
+      .then(updateContributors)
+      .catch((e) => {
+        logger.warn(`Error while updating contributors for '${collectiveSlug}': ${e.message}`);
+        throw e;
+      })
+      .finally(() => updating.delete(collectiveSlug));
+    promise.catch(() => {}); // Avoid an unhandled rejection when nobody waits for it anymore
+    updating.set(collectiveSlug, promise);
+  }
+  return updating.get(collectiveSlug);
+};
+
+const waitForUpdate = (collectiveSlug) => {
+  let timer;
+  const timeout = new Promise((resolve, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`Not available. Fetching contributors for collective '${collectiveSlug}'`)),
+      WAIT_FOR_UPDATE,
+    );
+  });
+  return Promise.race([startUpdate(collectiveSlug), timeout]).finally(() => clearTimeout(timer));
 };
 
 export async function fetchContributors({ collectiveSlug }) {
@@ -62,40 +89,22 @@ export async function fetchContributors({ collectiveSlug }) {
     throw new Error(`No collective found with slug ${collectiveSlug} (ignored)`);
   }
 
-  const cacheKey = `contributors_${collectiveSlug}`;
-
-  const cached = await cache.get(cacheKey);
+  const cached = await cache.get(`contributors_${collectiveSlug}`);
   if (cached) {
-    const { contributors, fetchedAt } = readEntry(cached);
+    const { contributors, notFound, fetchedAt } = readEntry(cached);
     if (Date.now() - fetchedAt > STALE_AFTER) {
-      refreshInBackground(collectiveSlug);
+      startUpdate(collectiveSlug);
+    }
+    if (notFound) {
+      throw notFoundError(collectiveSlug);
     }
     return contributors;
   }
 
-  // Fetch data from Open Collective API
-  const account = await fetchAccount(collectiveSlug);
-
-  // Trigger Update
-  logger.info(`Triggering contributors update for '${collectiveSlug}'`);
-  updateContributors(account);
-
-  // Try 30 times in 10 seconds to check if the data arrived
-  let iteration = 1;
-  while (iteration <= 30) {
-    logger.debug(`Waiting for contributors. Iteration #${iteration}`);
-    await sleep(333);
-    const cached = await cache.get(cacheKey);
-    if (cached) {
-      logger.info(`Available. Contributors ready for for collective '${collectiveSlug}'`);
-      return readEntry(cached).contributors;
-    }
-    iteration++;
-  }
-
-  throw new Error(`Not available. Fetching contributors for collective '${collectiveSlug}'`);
+  return waitForUpdate(collectiveSlug);
 }
 
+// Resolves with the contributors; rejects with a not found error (remembered) or the transient error (not remembered)
 const updateContributors = async (collective) => {
   let org = get(collective, 'settings.githubOrg');
   let repo = get(collective, 'settings.githubRepo');
@@ -108,34 +117,42 @@ const updateContributors = async (collective) => {
     }
   }
 
+  let fetchData;
+  let what;
   if (org) {
-    return queue
-      .add(() => getOrgData(org).then((data) => updateCollectiveGithubData(collective, data)))
-      .catch((e) => {
-        logger.error(`Error while fetching org '${org}' for collective '${collective.slug}'`);
-        logger.debug(e);
-      });
+    what = `org '${org}'`;
+    fetchData = () => getOrgData(org);
   } else if (repo) {
     const split = repo.split('/');
     if (split.length !== 2) {
       logger.warn(`Invalid GitHub information (githubRepo) for collective '${collective.slug}'`);
-      return;
+      return rememberNotFound(collective);
     }
-    const options = {
-      owner: split[0],
-      repo: split[1],
-    };
-    return queue
-      .add(() => getRepoData(options).then((data) => updateCollectiveGithubData(collective, data)))
-      .catch((e) => {
-        logger.error(
-          `Error while fetching repo '${options.owner}/${options.repo}' for collective '${collective.slug}'`,
-        );
-        logger.debug(e);
-      });
+    what = `repo '${repo}'`;
+    fetchData = () => getRepoData({ owner: split[0], repo: split[1] });
   } else {
     logger.warn(`No GitHub information available for collective '${collective.slug}'`);
+    return rememberNotFound(collective);
   }
+
+  try {
+    return await queue.add(() => fetchData().then((data) => updateCollectiveGithubData(collective, data)));
+  } catch (e) {
+    logger.error(`Error while fetching ${what} for collective '${collective.slug}': ${e.message}`);
+    logger.debug(e);
+    if (e.status === 404) {
+      return rememberNotFound(collective);
+    }
+    // Transient (GitHub 5xx, rate limit, network): answered 503 by the banner, and not remembered
+    throw new Error(`Not available. Fetching ${what} for collective '${collective.slug}': ${e.message}`, {
+      cause: e,
+    });
+  }
+};
+
+const rememberNotFound = async (collective) => {
+  await cache.set(`contributors_${collective.slug}`, { notFound: true, fetchedAt: Date.now() }, EXPIRES_IN);
+  throw notFoundError(collective.slug);
 };
 
 const updateCollectiveGithubData = async (collective, githubData) => {
@@ -148,4 +165,5 @@ const updateCollectiveGithubData = async (collective, githubData) => {
   );
 
   logger.info(`Successfully updated contributors for '${collective.slug}'`);
+  return githubContributors;
 };
