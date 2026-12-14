@@ -57,7 +57,7 @@ async function getAllOrganizationPublicRepos(org, accessToken) {
     try {
       fetchRepos = await listRepos(page).then(getData);
     } catch (error) {
-      if (error.status !== 404 || listRepos !== listOrgRepos) {
+      if (error.status !== 404 || page !== 1) {
         throw error;
       }
       logger.verbose(`${org} is not a GitHub organization, listing its repositories as a user`);

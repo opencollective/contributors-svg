@@ -28,10 +28,13 @@ const orgs = {
   ratelimited: [{ name: 'limited', owner: { login: 'ratelimited' }, stargazers_count: 1 }],
   secondaryratelimited: [{ name: 'limited', owner: { login: 'secondaryratelimited' }, stargazers_count: 1 }],
   secondarynoretry: [{ name: 'limited', owner: { login: 'secondarynoretry' }, stargazers_count: 1 }],
+  // 100 repositories, then a 404 on page 2 (deleted while being scanned)
+  vanishing: range(100, (i) => ({ name: `repo-${i}`, owner: { login: 'vanishing' }, stargazers_count: i })),
 };
 // GitHub users: /orgs/:user/repos is a 404 for them
 const users = {
   medz: [{ name: 'app', owner: { login: 'medz' }, stargazers_count: 7 }],
+  vanishing: [{ name: 'app', owner: { login: 'vanishing' }, stargazers_count: 1 }],
 };
 const contributors = {
   'babel/babel': range(150, (i) => ({ login: `user-${i}`, contributions: i + 1, id: i })),
@@ -75,6 +78,12 @@ before(() => {
     const page = Number(url.searchParams.get('page') || 1);
     const perPage = Number(url.searchParams.get('per_page') || 30);
     let match;
+    if (url.pathname === '/orgs/vanishing/repos' && page === 2) {
+      return new Response(JSON.stringify({ message: 'Not Found' }), {
+        status: 404,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
     if ((match = url.pathname.match(/^\/orgs\/([^/]+)\/repos$/)) && orgs[match[1]]) {
       return json(orgs[match[1]], page, perPage);
     }
@@ -170,4 +179,9 @@ test('organization: a GitHub user instead, their own public repositories', async
 
 test('organization: neither an organization nor a user still fails', async () => {
   await assert.rejects(getOrgData('nobody'), { status: 404 });
+});
+
+test('organization: a 404 after the first page still fails, without listing user repositories', async () => {
+  await assert.rejects(getOrgData('vanishing'), { status: 404 });
+  assert.ok(!requests.some((r) => r.path.startsWith('/users/vanishing/')));
 });
